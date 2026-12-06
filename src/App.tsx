@@ -1,0 +1,847 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Inbox,
+  CheckCircle2,
+  Settings,
+  Search,
+  RefreshCw,
+  Lock,
+  ArrowLeft,
+  Mail,
+  Phone,
+  Building2,
+  Briefcase,
+  Wallet,
+  Copy,
+  Check,
+  Send,
+  ExternalLink,
+  MessageCircle,
+  Download,
+  Loader2,
+  AlertCircle,
+  Archive,
+} from "lucide-react";
+import {
+  fetchInquiries,
+  fetchReplies,
+  isSupabaseConfigured,
+  sendReplyViaApi,
+  supabase,
+  updateInquiryStatus,
+} from "./lib/supabase";
+import { Inquiry, InquiryReply, InquiryStatus } from "./types";
+
+type TabType = "inbox" | "replied" | "setup";
+
+const EXPECTED_PIN =
+  (import.meta.env.VITE_ADMIN_PIN as string | undefined) || "2026";
+
+export function App() {
+  const [unlocked, setUnlocked] = useState<boolean>(() => {
+    return sessionStorage.getItem("zoriq_inbox_unlocked") === "1";
+  });
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState("");
+
+  const [activeTab, setActiveTab] = useState<TabType>("inbox");
+  const [inquiries, setInquiries] = useState<Inquiry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<"all" | InquiryStatus>("all");
+
+  const [selectedInquiry, setSelectedInquiry] = useState<Inquiry | null>(null);
+  const [replies, setReplies] = useState<InquiryReply[]>([]);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  // Reply composer
+  const [replySubject, setReplySubject] = useState("");
+  const [replyBody, setReplyBody] = useState("");
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replyFeedback, setReplyFeedback] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
+
+  // PWA Install Prompt
+  const [installPrompt, setInstallPrompt] = useState<any>(null);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    window.addEventListener("beforeinstallprompt", handler);
+    return () => window.removeEventListener("beforeinstallprompt", handler);
+  }, []);
+
+  const loadData = async () => {
+    setLoading(true);
+    setLoadError("");
+    try {
+      const list = await fetchInquiries();
+      setInquiries(list);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : "Failed to load inquiries."
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!unlocked) return;
+    loadData();
+
+    if (supabase) {
+      const channel = supabase
+        .channel("zoriq-inquiries-realtime")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "contact_inquiries" },
+          () => {
+            loadData();
+          }
+        )
+        .subscribe();
+
+      return () => {
+        supabase?.removeChannel(channel);
+      };
+    }
+  }, [unlocked]);
+
+  const handleUnlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pinInput.trim() === EXPECTED_PIN) {
+      sessionStorage.setItem("zoriq_inbox_unlocked", "1");
+      sessionStorage.setItem("zoriq_inbox_pin", pinInput.trim());
+      setUnlocked(true);
+      setPinError("");
+    } else {
+      setPinError("Incorrect PIN. Please try again.");
+    }
+  };
+
+  const handleLock = () => {
+    sessionStorage.removeItem("zoriq_inbox_unlocked");
+    sessionStorage.removeItem("zoriq_inbox_pin");
+    setUnlocked(false);
+    setPinInput("");
+    setSelectedInquiry(null);
+  };
+
+  const openInquiry = async (inq: Inquiry) => {
+    setSelectedInquiry(inq);
+    setReplySubject(`Re: Your ZORIQ Inquiry — ${inq.business_name}`);
+    setReplyBody(
+      `Hi ${inq.full_name},\n\nThank you for reaching out to ZORIQ regarding ${inq.service} for ${inq.business_name}.\n\n`
+    );
+    setReplyFeedback(null);
+    const history = await fetchReplies(inq.id);
+    setReplies(history);
+  };
+
+  const copyText = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(label);
+      setTimeout(() => setCopiedField(null), 1600);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleSendReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedInquiry) return;
+    if (!replySubject.trim() || !replyBody.trim()) {
+      setReplyFeedback({
+        type: "err",
+        text: "Please enter both a subject and a reply message.",
+      });
+      return;
+    }
+
+    setSendingReply(true);
+    setReplyFeedback(null);
+    try {
+      const pin = sessionStorage.getItem("zoriq_inbox_pin") || EXPECTED_PIN;
+      const result = await sendReplyViaApi({
+        inquiryId: selectedInquiry.id,
+        to: selectedInquiry.email,
+        recipientName: selectedInquiry.full_name,
+        subject: replySubject.trim(),
+        message: replyBody.trim(),
+        pin,
+      });
+
+      setReplyFeedback({ type: "ok", text: result.detail });
+      setInquiries((prev) =>
+        prev.map((item) =>
+          item.id === selectedInquiry.id
+            ? { ...item, status: "replied", replied_at: new Date().toISOString() }
+            : item
+        )
+      );
+      setSelectedInquiry((prev) =>
+        prev ? { ...prev, status: "replied" } : null
+      );
+      const history = await fetchReplies(selectedInquiry.id);
+      setReplies(history);
+    } catch (err) {
+      setReplyFeedback({
+        type: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Could not send via API. Use 'Open in Mail App' below.",
+      });
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
+  const handleStatusChange = async (inq: Inquiry, nextStatus: InquiryStatus) => {
+    try {
+      await updateInquiryStatus(inq.id, nextStatus);
+      setInquiries((prev) =>
+        prev.map((item) =>
+          item.id === inq.id ? { ...item, status: nextStatus } : item
+        )
+      );
+      if (selectedInquiry?.id === inq.id) {
+        setSelectedInquiry({ ...selectedInquiry, status: nextStatus });
+      }
+    } catch {
+      // Ignore error in demo mode
+    }
+  };
+
+  const filteredInquiries = useMemo(() => {
+    return inquiries.filter((inq) => {
+      if (activeTab === "replied" && inq.status !== "replied") return false;
+      if (
+        activeTab === "inbox" &&
+        statusFilter !== "all" &&
+        inq.status !== statusFilter
+      ) {
+        return false;
+      }
+
+      const q = search.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        inq.full_name.toLowerCase().includes(q) ||
+        inq.business_name.toLowerCase().includes(q) ||
+        inq.email.toLowerCase().includes(q) ||
+        inq.phone.toLowerCase().includes(q) ||
+        inq.service.toLowerCase().includes(q)
+      );
+    });
+  }, [inquiries, activeTab, statusFilter, search]);
+
+  const newCount = useMemo(
+    () => inquiries.filter((i) => i.status === "new").length,
+    [inquiries]
+  );
+
+  // PIN Lock Screen
+  if (!unlocked) {
+    return (
+      <div className="min-h-[100svh] bg-obsidian text-white flex flex-col items-center justify-center px-6">
+        <div className="w-full max-w-sm rounded-3xl border border-white/10 bg-card p-7 text-center shadow-2xl">
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-gradient-to-br from-amber/20 to-crimson/20 border border-crimson/30 flex items-center justify-center mb-4">
+            <Lock className="w-5 h-5 text-amber" />
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight">ZORIQ Inbox</h1>
+          <p className="mt-1.5 text-sm text-white/60">
+            Enter your admin PIN to view website inquiries &amp; reply.
+          </p>
+
+          <form onSubmit={handleUnlock} className="mt-6 space-y-4">
+            <input
+              type="password"
+              inputMode="numeric"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              placeholder="Enter PIN (default: 2026)"
+              className="w-full rounded-2xl bg-white/5 border border-white/15 px-4 py-3.5 text-center text-lg tracking-[0.3em] text-white placeholder:text-white/35 placeholder:tracking-normal placeholder:text-sm focus:outline-none focus:border-amber"
+            />
+            {pinError && <p className="text-xs text-rose-400">{pinError}</p>}
+            <button
+              type="submit"
+              className="w-full rounded-full bg-white text-[#111] font-semibold py-3.5 text-sm hover:opacity-95 transition-opacity"
+            >
+              Unlock App
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Inquiry Detail & Direct Reply Screen
+  if (selectedInquiry) {
+    const cleanPhone = selectedInquiry.phone.replace(/[^\d+]/g, "");
+    const waPhone = selectedInquiry.phone.replace(/\D/g, "");
+    const mailtoHref = `mailto:${encodeURIComponent(
+      selectedInquiry.email
+    )}?subject=${encodeURIComponent(replySubject)}&body=${encodeURIComponent(
+      replyBody
+    )}`;
+
+    return (
+      <div className="min-h-[100svh] bg-obsidian text-white flex flex-col">
+        {/* Top Bar */}
+        <header className="sticky top-0 z-30 bg-obsidian/90 backdrop-blur-lg border-b border-white/10 px-4 py-3 safe-top flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => setSelectedInquiry(null)}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-white/85 hover:text-white"
+          >
+            <ArrowLeft className="w-5 h-5" />
+            Back
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                handleStatusChange(
+                  selectedInquiry,
+                  selectedInquiry.status === "archived" ? "new" : "archived"
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/85"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              {selectedInquiry.status === "archived" ? "Unarchive" : "Archive"}
+            </button>
+          </div>
+        </header>
+
+        <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5 max-w-2xl w-full mx-auto pb-12">
+          {/* Sender Header Card */}
+          <div className="rounded-2xl border border-white/10 bg-card p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-bold text-white">
+                  {selectedInquiry.full_name}
+                </h2>
+                <p className="text-sm text-amber flex items-center gap-1.5 mt-0.5">
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  {selectedInquiry.business_name}
+                </p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-full text-[11px] font-mono uppercase ${
+                  selectedInquiry.status === "replied"
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                    : selectedInquiry.status === "archived"
+                    ? "bg-white/10 text-white/60"
+                    : "bg-crimson/20 text-amber border border-crimson/40"
+                }`}
+              >
+                {selectedInquiry.status}
+              </span>
+            </div>
+
+            <p className="mt-2 text-xs font-mono text-white/45">
+              Received:{" "}
+              {new Date(selectedInquiry.created_at).toLocaleString()}
+            </p>
+
+            {/* Every Sender Address & Contact Channel */}
+            <div className="mt-5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-white/5 border border-white/10 p-3">
+                <div className="min-w-0">
+                  <span className="block text-[11px] font-mono uppercase text-white/50">
+                    Sender Email Address
+                  </span>
+                  <span className="block text-sm font-medium text-white truncate">
+                    {selectedInquiry.email}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => copyText("email", selectedInquiry.email)}
+                    className="p-2 rounded-lg bg-white/10 hover:bg-white/15"
+                    aria-label="Copy email address"
+                  >
+                    {copiedField === "email" ? (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                  </button>
+                  <a
+                    href={`mailto:${selectedInquiry.email}`}
+                    className="p-2 rounded-lg bg-crimson/25 text-amber hover:bg-crimson/35"
+                    aria-label="Email sender"
+                  >
+                    <Mail className="w-4 h-4" />
+                  </a>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-xl bg-white/5 border border-white/10 p-3">
+                <div className="min-w-0">
+                  <span className="block text-[11px] font-mono uppercase text-white/50">
+                    Sender Phone / WhatsApp
+                  </span>
+                  <span className="block text-sm font-medium text-white truncate">
+                    {selectedInquiry.phone}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => copyText("phone", selectedInquiry.phone)}
+                    className="p-2 rounded-lg bg-white/10 hover:bg-white/15"
+                    aria-label="Copy phone number"
+                  >
+                    {copiedField === "phone" ? (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-4 h-4" />
+                    )}
+                  </button>
+                  <a
+                    href={`tel:${cleanPhone}`}
+                    className="p-2 rounded-lg bg-white/10 hover:bg-white/15"
+                    aria-label="Call sender"
+                  >
+                    <Phone className="w-4 h-4" />
+                  </a>
+                  {waPhone && (
+                    <a
+                      href={`https://wa.me/${waPhone}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-2 rounded-lg bg-emerald-500/20 text-emerald-300"
+                      aria-label="Message on WhatsApp"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                  <span className="flex items-center gap-1.5 text-[11px] font-mono uppercase text-white/50">
+                    <Briefcase className="w-3.5 h-3.5" /> Service
+                  </span>
+                  <span className="mt-1 block text-sm font-medium text-white">
+                    {selectedInquiry.service}
+                  </span>
+                </div>
+                <div className="rounded-xl bg-white/5 border border-white/10 p-3">
+                  <span className="flex items-center gap-1.5 text-[11px] font-mono uppercase text-white/50">
+                    <Wallet className="w-3.5 h-3.5" /> Budget
+                  </span>
+                  <span className="mt-1 block text-sm font-medium text-white">
+                    {selectedInquiry.budget}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Project Brief */}
+            <div className="mt-4 pt-4 border-t border-white/10">
+              <span className="block text-[11px] font-mono uppercase text-white/50 mb-1.5">
+                Project Description
+              </span>
+              <p className="text-sm text-white/90 leading-relaxed whitespace-pre-wrap">
+                {selectedInquiry.message}
+              </p>
+            </div>
+          </div>
+
+          {/* Direct In-App Reply Composer */}
+          <form
+            onSubmit={handleSendReply}
+            className="rounded-2xl border border-white/10 bg-card p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">
+                Reply Directly to {selectedInquiry.full_name}
+              </h3>
+              <span className="text-[11px] font-mono text-white/50">
+                From: zoriq556@gmail.com
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-mono text-white/60 mb-1.5">
+                To
+              </label>
+              <input
+                type="text"
+                readOnly
+                value={selectedInquiry.email}
+                className="w-full rounded-xl bg-white/5 border border-white/10 px-3.5 py-2.5 text-sm text-white/75"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-mono text-white/60 mb-1.5">
+                Subject
+              </label>
+              <input
+                type="text"
+                value={replySubject}
+                onChange={(e) => setReplySubject(e.target.value)}
+                className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-amber"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-mono text-white/60 mb-1.5">
+                Message
+              </label>
+              <textarea
+                rows={5}
+                value={replyBody}
+                onChange={(e) => setReplyBody(e.target.value)}
+                className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-amber resize-y"
+              />
+            </div>
+
+            {replyFeedback && (
+              <div
+                className={`flex items-start gap-2.5 rounded-xl p-3 text-xs ${
+                  replyFeedback.type === "ok"
+                    ? "bg-emerald-500/15 border border-emerald-500/30 text-emerald-200"
+                    : "bg-rose-500/15 border border-rose-500/30 text-rose-200"
+                }`}
+              >
+                {replyFeedback.type === "ok" ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{replyFeedback.text}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="submit"
+                disabled={sendingReply}
+                className="flex-1 inline-flex items-center justify-center gap-2 rounded-full bg-white text-[#111] font-semibold py-3 px-5 text-sm disabled:opacity-60"
+              >
+                {sendingReply ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Sending...
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-4 h-4" />
+                    Send Reply via App
+                  </>
+                )}
+              </button>
+
+              <a
+                href={mailtoHref}
+                className="inline-flex items-center justify-center gap-2 rounded-full bg-white/10 border border-white/15 text-white font-medium py-3 px-5 text-sm"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open in Mail App
+              </a>
+            </div>
+          </form>
+
+          {/* Reply History */}
+          {replies.length > 0 && (
+            <div className="rounded-2xl border border-white/10 bg-card p-5 space-y-3">
+              <h4 className="text-xs font-mono uppercase tracking-wider text-white/60">
+                Sent Replies ({replies.length})
+              </h4>
+              {replies.map((r) => (
+                <div
+                  key={r.id}
+                  className="rounded-xl bg-white/5 border border-white/10 p-3.5 text-sm"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs text-white/55">
+                    <span>{r.subject}</span>
+                    <span>{new Date(r.created_at).toLocaleDateString()}</span>
+                  </div>
+                  <p className="mt-2 text-white/85 whitespace-pre-wrap text-xs leading-relaxed">
+                    {r.body}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-[100svh] bg-obsidian text-white flex flex-col pb-24">
+      {/* Top App Bar */}
+      <header className="sticky top-0 z-30 bg-obsidian/90 backdrop-blur-lg border-b border-white/10 px-4 py-3.5 safe-top">
+        <div className="max-w-2xl mx-auto flex items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-lg tracking-tight">
+                ZORIQ Inbox
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase ${
+                  isSupabaseConfigured
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-amber/20 text-amber"
+                }`}
+              >
+                {isSupabaseConfigured ? "Live" : "Demo"}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {installPrompt && (
+              <button
+                type="button"
+                onClick={async () => {
+                  installPrompt.prompt();
+                  await installPrompt.userChoice;
+                  setInstallPrompt(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-white text-[#111] px-3 py-1.5 text-xs font-semibold"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Install
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={loadData}
+              aria-label="Refresh inquiries"
+              className="w-9 h-9 rounded-full bg-white/5 border border-white/10 flex items-center justify-center"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${loading ? "animate-spin" : ""}`}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={handleLock}
+              aria-label="Lock app"
+              className="w-9 h-9 rounded-full bg-white/5 border border-white/10 flex items-center justify-center"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 px-4 pt-4 max-w-2xl w-full mx-auto">
+        {activeTab !== "setup" ? (
+          <>
+            {/* Search */}
+            <div className="relative">
+              <Search className="w-4 h-4 text-white/45 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search sender, email, phone, or business..."
+                className="w-full rounded-2xl bg-card border border-white/10 pl-10 pr-4 py-3 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-amber"
+              />
+            </div>
+
+            {/* Filter Chips */}
+            {activeTab === "inbox" && (
+              <div className="flex items-center gap-2 mt-3 overflow-x-auto pb-1">
+                {(["all", "new", "replied", "archived"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-medium capitalize shrink-0 ${
+                      statusFilter === st
+                        ? "bg-white text-[#111]"
+                        : "bg-white/5 text-white/70 border border-white/10"
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {loadError && (
+              <div className="mt-4 rounded-2xl bg-rose-500/15 border border-rose-500/30 p-4 text-xs text-rose-200">
+                {loadError}
+              </div>
+            )}
+
+            {/* Inquiry List */}
+            <div className="mt-4 space-y-3">
+              {filteredInquiries.length === 0 ? (
+                <div className="rounded-2xl border border-white/10 bg-card p-8 text-center text-sm text-white/55">
+                  No inquiries match your filter.
+                </div>
+              ) : (
+                filteredInquiries.map((inq) => (
+                  <button
+                    key={inq.id}
+                    type="button"
+                    onClick={() => openInquiry(inq)}
+                    className="w-full text-left rounded-2xl border border-white/10 bg-card p-4 hover:border-white/25 transition-colors active:scale-[0.99]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h3 className="font-bold text-base text-white truncate">
+                          {inq.full_name}
+                        </h3>
+                        <p className="text-xs text-amber truncate">
+                          {inq.business_name}
+                        </p>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-mono uppercase shrink-0 ${
+                          inq.status === "replied"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : inq.status === "archived"
+                            ? "bg-white/10 text-white/50"
+                            : "bg-crimson/25 text-amber"
+                        }`}
+                      >
+                        {inq.status}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 space-y-1 text-xs text-white/75">
+                      <p className="truncate flex items-center gap-1.5">
+                        <Mail className="w-3.5 h-3.5 text-white/45 shrink-0" />
+                        {inq.email}
+                      </p>
+                      <p className="truncate flex items-center gap-1.5">
+                        <Phone className="w-3.5 h-3.5 text-white/45 shrink-0" />
+                        {inq.phone}
+                      </p>
+                    </div>
+
+                    <p className="mt-2.5 text-xs text-white/55 line-clamp-2">
+                      {inq.message}
+                    </p>
+
+                    <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between text-[11px] font-mono text-white/45">
+                      <span className="truncate">{inq.service}</span>
+                      <span className="shrink-0">
+                        {new Date(inq.created_at).toLocaleDateString()}
+                      </span>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          /* Setup & Mobile Install Guide Tab */
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-white/10 bg-card p-5">
+              <h2 className="text-lg font-bold text-white">
+                Install as a Mobile App
+              </h2>
+              <ul className="mt-3 space-y-2 text-sm text-white/75">
+                <li>
+                  <strong className="text-white">Android (Chrome):</strong> Tap
+                  the <span className="text-amber">⋮ menu</span> →{" "}
+                  <strong>Add to Home screen</strong> /{" "}
+                  <strong>Install app</strong>.
+                </li>
+                <li>
+                  <strong className="text-white">iPhone (Safari):</strong> Tap{" "}
+                  <span className="text-amber">Share</span> →{" "}
+                  <strong>Add to Home Screen</strong>.
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-2xl border border-white/10 bg-card p-5 space-y-2 text-sm text-white/75">
+              <h2 className="text-lg font-bold text-white">
+                Connect Live Inquiries &amp; Email Replies
+              </h2>
+              <p>
+                1. Run <code>supabase-schema.sql</code> in your Supabase SQL
+                Editor.
+              </p>
+              <p>
+                2. Add <code>VITE_SUPABASE_URL</code> and{" "}
+                <code>VITE_SUPABASE_ANON_KEY</code> to both your main ZORIQ
+                website and this mobile app.
+              </p>
+              <p>
+                3. Add <code>GMAIL_USER=zoriq556@gmail.com</code> and your Gmail{" "}
+                <strong>App Password</strong> (<code>GMAIL_APP_PASSWORD</code>)
+                in Vercel/Netlify environment variables to send replies directly
+                from this app.
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Bottom Tab Bar */}
+      <nav className="fixed bottom-0 left-0 right-0 z-30 bg-obsidian/95 backdrop-blur-lg border-t border-white/10 px-6 py-2.5 safe-bottom">
+        <div className="max-w-md mx-auto flex items-center justify-around">
+          <button
+            type="button"
+            onClick={() => setActiveTab("inbox")}
+            className={`flex flex-col items-center gap-1 text-xs ${
+              activeTab === "inbox" ? "text-amber font-semibold" : "text-white/55"
+            }`}
+          >
+            <div className="relative">
+              <Inbox className="w-5 h-5" />
+              {newCount > 0 && (
+                <span className="absolute -top-1.5 -right-2 px-1.5 py-0.2 rounded-full bg-crimson text-[10px] text-white font-bold">
+                  {newCount}
+                </span>
+              )}
+            </div>
+            Inbox
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("replied")}
+            className={`flex flex-col items-center gap-1 text-xs ${
+              activeTab === "replied"
+                ? "text-amber font-semibold"
+                : "text-white/55"
+            }`}
+          >
+            <CheckCircle2 className="w-5 h-5" />
+            Replied
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("setup")}
+            className={`flex flex-col items-center gap-1 text-xs ${
+              activeTab === "setup" ? "text-amber font-semibold" : "text-white/55"
+            }`}
+          >
+            <Settings className="w-5 h-5" />
+            Setup
+          </button>
+        </div>
+      </nav>
+    </div>
+  );
+}
+
+export default App;

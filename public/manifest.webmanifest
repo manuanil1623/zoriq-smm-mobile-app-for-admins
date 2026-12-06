@@ -1,0 +1,18 @@
+{
+  "name": "ZORIQ Inbox",
+  "short_name": "ZORIQ Inbox",
+  "description": "Mobile inquiry manager & direct email reply app for ZORIQ.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#050203",
+  "theme_color": "#050203",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
