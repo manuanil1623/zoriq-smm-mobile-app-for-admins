@@ -49,7 +49,8 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | InquiryStatus>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | InquiryStatus>("new");
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [selectedInquiry, setSelectedInquiry] = useState<Inquiry | null>(null);
   const [replies, setReplies] = useState<InquiryReply[]>([]);
@@ -204,19 +205,44 @@ export function App() {
     }
   };
 
-  const handleStatusChange = async (inq: Inquiry, nextStatus: InquiryStatus) => {
+  const handleStatusChange = async (
+    inq: Inquiry,
+    nextStatus: InquiryStatus,
+    closeDetail = false
+  ) => {
     try {
       await updateInquiryStatus(inq.id, nextStatus);
+      const nowIso = new Date().toISOString();
       setInquiries((prev) =>
         prev.map((item) =>
-          item.id === inq.id ? { ...item, status: nextStatus } : item
+          item.id === inq.id
+            ? {
+                ...item,
+                status: nextStatus,
+                replied_at:
+                  nextStatus === "replied" ? nowIso : item.replied_at,
+              }
+            : item
         )
       );
-      if (selectedInquiry?.id === inq.id) {
+      if (closeDetail) {
+        setSelectedInquiry(null);
+      } else if (selectedInquiry?.id === inq.id) {
         setSelectedInquiry({ ...selectedInquiry, status: nextStatus });
       }
-    } catch {
-      // Ignore error in demo mode
+      setToastMessage(
+        nextStatus === "replied"
+          ? `Marked ${inq.full_name} as Replied and moved to Replied tab.`
+          : nextStatus === "new"
+          ? `Moved ${inq.full_name} back to Inbox.`
+          : `Archived ${inq.full_name}.`
+      );
+      setTimeout(() => setToastMessage(null), 3000);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update inquiry status.";
+      setReplyFeedback({ type: "err", text: msg });
+      setLoadError(msg);
     }
   };
 
@@ -245,6 +271,11 @@ export function App() {
 
   const newCount = useMemo(
     () => inquiries.filter((i) => i.status === "new").length,
+    [inquiries]
+  );
+
+  const repliedCount = useMemo(
+    () => inquiries.filter((i) => i.status === "replied").length,
     [inquiries]
   );
 
@@ -307,6 +338,26 @@ export function App() {
           </button>
 
           <div className="flex items-center gap-2">
+            {selectedInquiry.status !== "replied" ? (
+              <button
+                type="button"
+                onClick={() =>
+                  handleStatusChange(selectedInquiry, "replied", true)
+                }
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Mark as Replied
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => handleStatusChange(selectedInquiry, "new", true)}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white/85"
+              >
+                Move to Inbox
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -663,7 +714,7 @@ export function App() {
             {/* Filter Chips */}
             {activeTab === "inbox" && (
               <div className="flex items-center gap-2 mt-3 overflow-x-auto pb-1">
-                {(["all", "new", "replied", "archived"] as const).map((st) => (
+                {(["new", "all", "archived"] as const).map((st) => (
                   <button
                     key={st}
                     type="button"
@@ -674,9 +725,16 @@ export function App() {
                         : "bg-white/5 text-white/70 border border-white/10"
                     }`}
                   >
-                    {st}
+                    {st === "new" ? "Unreplied" : st}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {toastMessage && (
+              <div className="mt-3 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 p-3 text-xs text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                <span>{toastMessage}</span>
               </div>
             )}
 
@@ -694,11 +752,18 @@ export function App() {
                 </div>
               ) : (
                 filteredInquiries.map((inq) => (
-                  <button
+                  <div
                     key={inq.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => openInquiry(inq)}
-                    className="w-full text-left rounded-2xl border border-white/10 bg-card p-4 hover:border-white/25 transition-colors active:scale-[0.99]"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openInquiry(inq);
+                      }
+                    }}
+                    className="w-full text-left rounded-2xl border border-white/10 bg-card p-4 hover:border-white/25 transition-colors active:scale-[0.99] cursor-pointer"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -737,13 +802,39 @@ export function App() {
                       {inq.message}
                     </p>
 
-                    <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between text-[11px] font-mono text-white/45">
+                    <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-[11px] font-mono text-white/45">
                       <span className="truncate">{inq.service}</span>
-                      <span className="shrink-0">
-                        {new Date(inq.created_at).toLocaleDateString()}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {inq.status !== "replied" ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleStatusChange(inq, "replied");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-[10px] font-sans font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            Mark Replied
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleStatusChange(inq, "new");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[10px] font-sans font-medium text-white/75 hover:bg-white/15"
+                          >
+                            Move to Inbox
+                          </button>
+                        )}
+                        <span>
+                          {new Date(inq.created_at).toLocaleDateString()}
+                        </span>
+                      </div>
                     </div>
-                  </button>
+                  </div>
                 ))
               )}
             </div>
@@ -824,7 +915,14 @@ export function App() {
                 : "text-white/55"
             }`}
           >
-            <CheckCircle2 className="w-5 h-5" />
+            <div className="relative">
+              <CheckCircle2 className="w-5 h-5" />
+              {repliedCount > 0 && (
+                <span className="absolute -top-1.5 -right-2 px-1.5 py-0.2 rounded-full bg-emerald-500/90 text-[10px] text-white font-bold">
+                  {repliedCount}
+                </span>
+              )}
+            </div>
             Replied
           </button>
 
