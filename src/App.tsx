@@ -32,10 +32,12 @@ import {
 } from "./lib/supabase";
 import { Inquiry, InquiryReply, InquiryStatus } from "./types";
 
-type TabType = "inbox" | "replied" | "setup";
+type TabType = "inbox" | "replied" | "settings";
 
 const EXPECTED_PIN =
   (import.meta.env.VITE_ADMIN_PIN as string | undefined) || "2026";
+
+const DEFAULT_SIGNATURE = "Best regards,\nZORIQ Team\nzoriq556@gmail.com";
 
 export function App() {
   const [unlocked, setUnlocked] = useState<boolean>(() => {
@@ -44,12 +46,42 @@ export function App() {
   const [pinInput, setPinInput] = useState("");
   const [pinError, setPinError] = useState("");
 
+  const [savedPin, setSavedPin] = useState<string>(() => {
+    return localStorage.getItem("zoriq_inbox_custom_pin") || EXPECTED_PIN;
+  });
+  const [replySignature, setReplySignature] = useState<string>(() => {
+    return localStorage.getItem("zoriq_reply_signature") ?? DEFAULT_SIGNATURE;
+  });
+  const [autoMarkOnMailApp, setAutoMarkOnMailApp] = useState<boolean>(() => {
+    return localStorage.getItem("zoriq_auto_mark_mail") !== "0";
+  });
+  const [defaultFilter, setDefaultFilter] = useState<"all" | InquiryStatus>(
+    () => {
+      const stored = localStorage.getItem("zoriq_default_filter");
+      return stored === "all" || stored === "archived" || stored === "new"
+        ? stored
+        : "new";
+    }
+  );
+
+  // Change PIN form state
+  const [currentPinInput, setCurrentPinInput] = useState("");
+  const [newPinInput, setNewPinInput] = useState("");
+  const [confirmPinInput, setConfirmPinInput] = useState("");
+  const [pinChangeMsg, setPinChangeMsg] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
+  const [sigSavedMsg, setSigSavedMsg] = useState(false);
+
   const [activeTab, setActiveTab] = useState<TabType>("inbox");
   const [inquiries, setInquiries] = useState<Inquiry[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | InquiryStatus>("new");
+  const [statusFilter, setStatusFilter] = useState<"all" | InquiryStatus>(
+    defaultFilter
+  );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [selectedInquiry, setSelectedInquiry] = useState<Inquiry | null>(null);
@@ -116,9 +148,8 @@ export function App() {
 
   const handleUnlock = (e: React.FormEvent) => {
     e.preventDefault();
-    if (pinInput.trim() === EXPECTED_PIN) {
+    if (pinInput.trim() === savedPin) {
       sessionStorage.setItem("zoriq_inbox_unlocked", "1");
-      sessionStorage.setItem("zoriq_inbox_pin", pinInput.trim());
       setUnlocked(true);
       setPinError("");
     } else {
@@ -126,9 +157,38 @@ export function App() {
     }
   };
 
+  const handleChangePin = (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinChangeMsg(null);
+    if (currentPinInput.trim() !== savedPin) {
+      setPinChangeMsg({ type: "err", text: "Current PIN is incorrect." });
+      return;
+    }
+    if (newPinInput.trim().length < 4) {
+      setPinChangeMsg({
+        type: "err",
+        text: "New PIN / password must be at least 4 characters.",
+      });
+      return;
+    }
+    if (newPinInput.trim() !== confirmPinInput.trim()) {
+      setPinChangeMsg({ type: "err", text: "New PINs do not match." });
+      return;
+    }
+    const updated = newPinInput.trim();
+    localStorage.setItem("zoriq_inbox_custom_pin", updated);
+    setSavedPin(updated);
+    setCurrentPinInput("");
+    setNewPinInput("");
+    setConfirmPinInput("");
+    setPinChangeMsg({
+      type: "ok",
+      text: "Login PIN updated successfully on this device.",
+    });
+  };
+
   const handleLock = () => {
     sessionStorage.removeItem("zoriq_inbox_unlocked");
-    sessionStorage.removeItem("zoriq_inbox_pin");
     setUnlocked(false);
     setPinInput("");
     setSelectedInquiry(null);
@@ -137,8 +197,9 @@ export function App() {
   const openInquiry = async (inq: Inquiry) => {
     setSelectedInquiry(inq);
     setReplySubject(`Re: Your ZORIQ Inquiry — ${inq.business_name}`);
+    const sig = replySignature.trim() ? `\n\n${replySignature.trim()}` : "";
     setReplyBody(
-      `Hi ${inq.full_name},\n\nThank you for reaching out to ZORIQ regarding ${inq.service} for ${inq.business_name}.\n\n`
+      `Hi ${inq.full_name},\n\nThank you for reaching out to ZORIQ regarding ${inq.service} for ${inq.business_name}.\n\n${sig}`
     );
     setReplyFeedback(null);
     const history = await fetchReplies(inq.id);
@@ -169,14 +230,13 @@ export function App() {
     setSendingReply(true);
     setReplyFeedback(null);
     try {
-      const pin = sessionStorage.getItem("zoriq_inbox_pin") || EXPECTED_PIN;
       const result = await sendReplyViaApi({
         inquiryId: selectedInquiry.id,
         to: selectedInquiry.email,
         recipientName: selectedInquiry.full_name,
         subject: replySubject.trim(),
         message: replyBody.trim(),
-        pin,
+        pin: EXPECTED_PIN,
       });
 
       setReplyFeedback({ type: "ok", text: result.detail });
@@ -601,6 +661,14 @@ export function App() {
 
               <a
                 href={mailtoHref}
+                onClick={() => {
+                  if (
+                    autoMarkOnMailApp &&
+                    selectedInquiry.status !== "replied"
+                  ) {
+                    handleStatusChange(selectedInquiry, "replied");
+                  }
+                }}
                 className="inline-flex items-center justify-center gap-2 rounded-full bg-white/10 border border-white/15 text-white font-medium py-3 px-5 text-sm"
               >
                 <ExternalLink className="w-4 h-4" />
@@ -697,7 +765,7 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex-1 px-4 pt-4 max-w-2xl w-full mx-auto">
-        {activeTab !== "setup" ? (
+        {activeTab !== "settings" ? (
           <>
             {/* Search */}
             <div className="relative">
@@ -840,8 +908,157 @@ export function App() {
             </div>
           </>
         ) : (
-          /* Setup & Mobile Install Guide Tab */
+          /* Settings Tab */
           <div className="space-y-4">
+            {/* Change Login PIN / Password */}
+            <form
+              onSubmit={handleChangePin}
+              className="rounded-2xl border border-white/10 bg-card p-5 space-y-3.5"
+            >
+              <div>
+                <h2 className="text-lg font-bold text-white">
+                  Change App Login PIN
+                </h2>
+                <p className="text-xs text-white/55 mt-0.5">
+                  Update the passcode used to unlock ZORIQ Inbox on this device.
+                </p>
+              </div>
+
+              <input
+                type="password"
+                value={currentPinInput}
+                onChange={(e) => setCurrentPinInput(e.target.value)}
+                placeholder="Current PIN"
+                className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-amber"
+              />
+              <input
+                type="password"
+                value={newPinInput}
+                onChange={(e) => setNewPinInput(e.target.value)}
+                placeholder="New PIN / Password (min 4 characters)"
+                className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-amber"
+              />
+              <input
+                type="password"
+                value={confirmPinInput}
+                onChange={(e) => setConfirmPinInput(e.target.value)}
+                placeholder="Confirm New PIN / Password"
+                className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder:text-white/40 focus:outline-none focus:border-amber"
+              />
+
+              {pinChangeMsg && (
+                <p
+                  className={`text-xs ${
+                    pinChangeMsg.type === "ok"
+                      ? "text-emerald-300"
+                      : "text-rose-400"
+                  }`}
+                >
+                  {pinChangeMsg.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                className="w-full rounded-full bg-white text-[#111] font-semibold py-2.5 text-sm hover:opacity-95 transition-opacity"
+              >
+                Update Login PIN
+              </button>
+            </form>
+
+            {/* Reply & Inbox Preferences */}
+            <div className="rounded-2xl border border-white/10 bg-card p-5 space-y-4">
+              <h2 className="text-lg font-bold text-white">
+                Inbox &amp; Reply Preferences
+              </h2>
+
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <span className="block text-sm font-medium text-white">
+                    Auto-mark Replied via Mail App
+                  </span>
+                  <span className="block text-xs text-white/55">
+                    Move inquiry to Replied when tapping &ldquo;Open in Mail
+                    App&rdquo;.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={autoMarkOnMailApp}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutoMarkOnMailApp(next);
+                    localStorage.setItem(
+                      "zoriq_auto_mark_mail",
+                      next ? "1" : "0"
+                    );
+                  }}
+                  className="w-5 h-5 accent-amber"
+                />
+              </label>
+
+              <div>
+                <label className="block text-xs font-mono uppercase text-white/60 mb-1.5">
+                  Default Inbox View
+                </label>
+                <select
+                  value={defaultFilter}
+                  onChange={(e) => {
+                    const val = e.target.value as "new" | "all" | "archived";
+                    setDefaultFilter(val);
+                    setStatusFilter(val);
+                    localStorage.setItem("zoriq_default_filter", val);
+                  }}
+                  className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-amber"
+                >
+                  <option value="new" className="bg-obsidian">
+                    Unreplied Inquiries
+                  </option>
+                  <option value="all" className="bg-obsidian">
+                    All Inquiries
+                  </option>
+                  <option value="archived" className="bg-obsidian">
+                    Archived
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-mono uppercase text-white/60 mb-1.5">
+                  Default Reply Signature
+                </label>
+                <textarea
+                  rows={3}
+                  value={replySignature}
+                  onChange={(e) => {
+                    setReplySignature(e.target.value);
+                    setSigSavedMsg(false);
+                  }}
+                  className="w-full rounded-xl bg-white/5 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-amber resize-y"
+                />
+                <div className="mt-2 flex items-center justify-between">
+                  <span className="text-xs text-emerald-300">
+                    {sigSavedMsg ? "Signature saved." : ""}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.setItem(
+                        "zoriq_reply_signature",
+                        replySignature
+                      );
+                      setSigSavedMsg(true);
+                      setTimeout(() => setSigSavedMsg(false), 2000);
+                    }}
+                    className="rounded-full bg-white/10 border border-white/15 px-4 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                  >
+                    Save Signature
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Install as Mobile App */}
             <div className="rounded-2xl border border-white/10 bg-card p-5">
               <h2 className="text-lg font-bold text-white">
                 Install as a Mobile App
@@ -861,25 +1078,35 @@ export function App() {
               </ul>
             </div>
 
-            <div className="rounded-2xl border border-white/10 bg-card p-5 space-y-2 text-sm text-white/75">
-              <h2 className="text-lg font-bold text-white">
-                Connect Live Inquiries &amp; Email Replies
-              </h2>
-              <p>
-                1. Run <code>supabase-schema.sql</code> in your Supabase SQL
-                Editor.
-              </p>
-              <p>
-                2. Add <code>VITE_SUPABASE_URL</code> and{" "}
-                <code>VITE_SUPABASE_ANON_KEY</code> to both your main ZORIQ
-                website and this mobile app.
-              </p>
-              <p>
-                3. Add <code>GMAIL_USER=zoriq556@gmail.com</code> and your Gmail{" "}
-                <strong>App Password</strong> (<code>GMAIL_APP_PASSWORD</code>)
-                in Vercel/Netlify environment variables to send replies directly
-                from this app.
-              </p>
+            {/* App Actions */}
+            <div className="rounded-2xl border border-white/10 bg-card p-5 flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={handleLock}
+                className="flex-1 inline-flex items-center justify-center gap-2 rounded-full bg-white/10 border border-white/15 py-2.5 px-4 text-xs font-semibold text-white"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                Lock App Now
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.removeItem("zoriq_inbox_custom_pin");
+                  localStorage.removeItem("zoriq_reply_signature");
+                  localStorage.removeItem("zoriq_auto_mark_mail");
+                  localStorage.removeItem("zoriq_default_filter");
+                  setSavedPin(EXPECTED_PIN);
+                  setReplySignature(DEFAULT_SIGNATURE);
+                  setAutoMarkOnMailApp(true);
+                  setDefaultFilter("new");
+                  setStatusFilter("new");
+                  setToastMessage("Settings reset to defaults.");
+                  setTimeout(() => setToastMessage(null), 2500);
+                }}
+                className="inline-flex items-center justify-center rounded-full bg-rose-500/15 border border-rose-500/30 py-2.5 px-4 text-xs font-semibold text-rose-200"
+              >
+                Reset Defaults
+              </button>
             </div>
           </div>
         )}
@@ -928,13 +1155,15 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => setActiveTab("setup")}
+            onClick={() => setActiveTab("settings")}
             className={`flex flex-col items-center gap-1 text-xs ${
-              activeTab === "setup" ? "text-amber font-semibold" : "text-white/55"
+              activeTab === "settings"
+                ? "text-amber font-semibold"
+                : "text-white/55"
             }`}
           >
             <Settings className="w-5 h-5" />
-            Setup
+            Settings
           </button>
         </div>
       </nav>
